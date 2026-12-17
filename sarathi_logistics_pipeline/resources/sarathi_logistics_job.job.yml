@@ -1,0 +1,190 @@
+# Sarathi Logistics ETL Pipeline — Lakeflow Jobs definition.
+#
+# 16 notebook tasks in dependency order:
+#   bronze (setup, ingestion) -> silver cleaning with a 2% event-quality gate
+#   -> gold (dimensional model, metrics & reconciliation) -> operational audit log.
+# Runs on serverless compute (this workspace allows serverless only — no classic
+# job clusters). No schedule: run manually
+# ("Run now with different parameters" overrides catalog / delivery_number / reference_date).
+
+resources:
+  jobs:
+    sarathi_logistics_etl_pipeline:
+      name: Sarathi Logistics ETL Pipeline
+
+      # Job parameters, overridable at run time. Notebook parameters bind to
+      # dbutils.widgets by exact name, and the notebooks define `catalog` (Unity
+      # Catalog name, default sarathi_logistics), `delivery_number` (event delivery
+      # batch number 1/2/3, default 1) and `reference_date` (business reference
+      # date, default 2026-11-30 23:59:00) widgets — so the parameter names below
+      # match those widgets and are pushed down to every task automatically.
+      parameters:
+        - name: catalog
+          default: sarathi_logistics
+        - name: delivery_number
+          default: "1"
+        - name: reference_date
+          default: "2026-11-30 23:59:00"
+
+      # Email notification on job failure (success email optional, currently off)
+      email_notifications:
+        on_failure:
+          - mohitchoudhary@cyntexa.com
+
+      # Compute: all tasks run on SERVERLESS compute. This workspace rejects classic
+      # clusters with "Only serverless compute is supported in the workspace"
+      # (Jobs API 400), so the intended job cluster (spark 14.3 LTS,
+      # Standard_DS3_v2, num_workers 2, key sarathi_etl_cluster) is replaced by
+      # serverless compute for every task — tasks with no explicit cluster run on
+      # serverless automatically.
+
+      tasks:
+        # ---------- 1. Bronze: catalog + schemas setup ----------
+        - task_key: setup
+          timeout_seconds: 600                     # 10 minutes
+          max_retries: 1
+          notebook_task:
+            notebook_path: ../src/bronze/00_setup.ipynb
+
+        # ---------- 2. Bronze: raw ingestion (delivery_number for logging) ----------
+        - task_key: ingestion
+          depends_on:
+            - task_key: setup
+          timeout_seconds: 1800                    # 30 minutes
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/bronze/01_ingestion.ipynb
+
+        # ---------- 3. Silver: clean hubs ----------
+        - task_key: clean_hubs
+          depends_on:
+            - task_key: ingestion
+          timeout_seconds: 900                     # 15 minutes
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/silver/cleaning/01_hubs_cleaning.ipynb
+
+        # ---------- 4. Silver: clean customers ----------
+        - task_key: clean_customers
+          depends_on:
+            - task_key: ingestion
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/silver/cleaning/02_customer_cleaning.ipynb
+
+        # ---------- 5. Silver: clean vehicles ----------
+        - task_key: clean_vehicles
+          depends_on:
+            - task_key: ingestion
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/silver/cleaning/03_vehicles_cleaning.ipynb
+
+        # ---------- 6. Silver: clean shipments (needs hubs + customers) ----------
+        - task_key: clean_shipments
+          depends_on:
+            - task_key: clean_hubs
+            - task_key: clean_customers
+          timeout_seconds: 1800
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/silver/Task 2. Trusted shipments and tracking events/04_shipments_cleaning.ipynb"
+
+        # ---------- 7. Silver: clean tracking events ----------
+        - task_key: clean_events
+          depends_on:
+            - task_key: clean_shipments
+          timeout_seconds: 1800
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/silver/Task 2. Trusted shipments and tracking events/05_shipments_event_cleaning.ipynb"
+
+        # ---------- 8. QUALITY GATE: stop the job when (rejected + unreadable)
+        # events exceed 2% of total events (raises an exception) ----------
+        - task_key: quality_check
+          depends_on:
+            - task_key: clean_events
+          timeout_seconds: 600
+          max_retries: 1
+          notebook_task:
+            notebook_path: ../src/silver/quality_check.ipynb
+
+        # ---------- 9. Silver: shipment status ----------
+        - task_key: build_status
+          depends_on:
+            - task_key: quality_check
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/silver/Task 2. Trusted shipments and tracking events/06_shipment_status.ipynb"
+
+        # ---------- 10. Silver: clean drivers ----------
+        - task_key: clean_drivers
+          depends_on:
+            - task_key: quality_check
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/silver/cleaning/07_drivers_cleaning.ipynb
+
+        # ---------- 11. Silver: driver SCD Type 2 history ----------
+        - task_key: driver_history
+          depends_on:
+            - task_key: clean_drivers
+          timeout_seconds: 1800
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/silver/Task 3. Driver history/08_drivers_history_scd2.ipynb"
+
+        # ---------- 12. Silver: clean rate cards ----------
+        - task_key: clean_rate_cards
+          depends_on:
+            - task_key: ingestion
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: ../src/silver/cleaning/09_rate_cards_cleaning.ipynb
+
+        # ---------- 13. Silver: clean invoices ----------
+        - task_key: clean_invoices
+          depends_on:
+            - task_key: ingestion
+          timeout_seconds: 900
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/silver/cleaning/10_invoices _cleaning.ipynb"
+
+        # ---------- 14. Gold: dimensional model (needs driver history, rate cards,
+        # invoices and shipment status) ----------
+        - task_key: dimensional_model
+          depends_on:
+            - task_key: driver_history
+            - task_key: clean_rate_cards
+            - task_key: clean_invoices
+            - task_key: build_status
+          timeout_seconds: 1800
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/gold/Dimensional Model/01_dimensional_model.ipynb"
+
+        # ---------- 15. Gold: delivery metrics + invoice reconciliation ----------
+        - task_key: metrics_reconciliation
+          depends_on:
+            - task_key: dimensional_model
+          timeout_seconds: 1800
+          max_retries: 2
+          notebook_task:
+            notebook_path: "../src/gold/Metrics & Invoice Reconciliation/02_metrics_and_reconcillation.ipynb"
+
+        # ---------- 16. Operational: record run details in
+        # operational.ingestion_audit and operational.ingestion_log ----------
+        - task_key: audit_log
+          depends_on:
+            - task_key: metrics_reconciliation
+          timeout_seconds: 300                     # 5 minutes
+          max_retries: 1
+          notebook_task:
+            notebook_path: ../src/operational/audit_log.ipynb
+
